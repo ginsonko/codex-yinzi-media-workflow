@@ -1,0 +1,443 @@
+name: R2 Offload Cloud Sync
+
+# 云端机房直推 Cloudflare R2 工作流（彻底告别家宽跨境慢传）
+# - 仅支持仓库所有者手动/CLI workflow_dispatch 触发，严禁 PR 或外部事件运行；
+# - 自动兼容草稿（draft）与正式版 Release，从 GitHub 机房高速拉取 7 个玲珑包并 8 线程并发直推 R2；
+# - 严格复用 9.5 GiB 免费容量护栏与按版本裁剪逻辑，单文件已存在且字节一致则秒级跳过。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发行版本号（如 0.7.6）'
+        required: true
+        type: string
+      keep_r2_versions:
+        description: 'R2 保留最近几代玲珑包（1-3，默认 2）'
+        required: false
+        default: '2'
+        type: string
+      kinds:
+        description: '可选：逗号分隔白名单后缀（留空表示全部 7 个标准包）'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: '仅做只读预检（不删除旧包、不上传新包）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r2-offload-sync-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  sync-r2:
+    name: Cloud-to-R2 Sync (${{ inputs.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TARGET_REPO: ${{ github.repository }}
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_KEEP_VERSIONS: ${{ inputs.keep_r2_versions }}
+      INPUT_KINDS: ${{ inputs.kinds }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Stream release assets directly to Cloudflare R2
+        shell: python3 {0}
+        run: |
+          import concurrent.futures
+          import hashlib
+          import hmac
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+
+          # 严格校验全部输入参数与凭据，防止注入或误删
+          ALLOWED_KINDS = (
+              "App.tar.gz",
+              "Setup.exe",
+              "Portable.exe",
+              "mac-arm64.dmg",
+              "mac-arm64.zip",
+              "mac-x64.dmg",
+              "mac-x64.zip",
+          )
+          R2_FREE_GUARD_BYTES = int(9.5 * 1024 * 1024 * 1024)
+          PART_BYTES = 8 * 1024 * 1024
+          MULTIPART_THRESHOLD = 24 * 1024 * 1024
+
+          ver = (os.environ.get("INPUT_VERSION") or "").strip()
+          if not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+              raise SystemExit(f"非法版本号: {ver!r}")
+
+          keep_raw = (os.environ.get("INPUT_KEEP_VERSIONS") or "2").strip()
+          if not re.fullmatch(r"[1-3]", keep_raw):
+              raise SystemExit(f"keep_r2_versions 必须为 1-3: {keep_raw!r}")
+          keep_versions = int(keep_raw)
+
+          kinds_raw = (os.environ.get("INPUT_KINDS") or "").strip()
+          if kinds_raw:
+              kinds = [k.strip() for k in kinds_raw.split(",") if k.strip()]
+              bad = [k for k in kinds if k not in ALLOWED_KINDS]
+              if bad:
+                  raise SystemExit(f"存在非白名单后缀: {bad}")
+          else:
+              kinds = list(ALLOWED_KINDS)
+
+          dry_run = (os.environ.get("INPUT_DRY_RUN") or "").strip().lower() == "true"
+          repo = os.environ["TARGET_REPO"]
+          gh_token = os.environ["GITHUB_TOKEN"]
+          account_id = (os.environ.get("R2_ACCOUNT_ID") or "").strip()
+          bucket = (os.environ.get("R2_BUCKET") or "").strip()
+          ak = (os.environ.get("R2_ACCESS_KEY_ID") or "").strip()
+          sk = (os.environ.get("R2_SECRET_ACCESS_KEY") or "").strip()
+          if not all((account_id, bucket, ak, sk)):
+              raise SystemExit("缺少 R2 Secrets（R2_ACCOUNT_ID / R2_BUCKET / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY）")
+
+          def parse_semver(v):
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          def plan_r2_prune(existing_objects, product_prefix, current_ver, keep_n):
+              """纯函数：仅清理指定产品前缀下超出留存代数的版本目录"""
+              clean_prefix = product_prefix.strip("/") + "/"
+              ver_to_keys = {}
+              for obj in existing_objects:
+                  k = obj["key"]
+                  if not k.startswith(clean_prefix):
+                      continue
+                  rest = k[len(clean_prefix):]
+                  if "/" not in rest:
+                      continue
+                  vseg = rest.split("/", 1)[0]
+                  if parse_semver(vseg) is None:
+                      continue
+                  ver_to_keys.setdefault(vseg, []).append(k)
+              all_vers = set(ver_to_keys.keys()) | {current_ver}
+              kept = set(sorted(all_vers, key=parse_semver, reverse=True)[:keep_n])
+              return sorted(k for v, ks in ver_to_keys.items() if v not in kept for k in ks)
+
+          class R2Client:
+              """纯标准库 S3 SigV4 客户端（机房内 8 线程并发直推）"""
+              def __init__(self, aid, bkt, access_key, secret_key):
+                  self.account_id = aid
+                  self.bucket = bkt
+                  self.ak = access_key
+                  self.sk = secret_key
+                  self.host = f"{aid}.r2.cloudflarestorage.com"
+
+              def _signed_request(self, method, uri_path, query_params=None, body=b"", extra_headers=None, timeout=120):
+                  now_utc = datetime.now(timezone.utc)
+                  amz_date = now_utc.strftime("%Y%m%dT%H%M%SZ")
+                  date_stamp = now_utc.strftime("%Y%m%d")
+                  payload_hash = hashlib.sha256(body).hexdigest()
+                  q_items = sorted((query_params or {}).items())
+                  canonical_qs = "&".join(
+                      f"{urllib.parse.quote(str(k), safe='')}={urllib.parse.quote(str(v), safe='')}"
+                      for k, v in q_items
+                  )
+                  hdrs_sign = {
+                      "host": self.host,
+                      "x-amz-content-sha256": payload_hash,
+                      "x-amz-date": amz_date,
+                  }
+                  canonical_headers = "".join(f"{k}:{hdrs_sign[k]}\n" for k in sorted(hdrs_sign))
+                  signed_headers = ";".join(sorted(hdrs_sign))
+                  canonical_req = (
+                      f"{method}\n{uri_path}\n{canonical_qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+                  )
+                  scope = f"{date_stamp}/auto/s3/aws4_request"
+                  sts = (
+                      f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+                      + hashlib.sha256(canonical_req.encode("utf-8")).hexdigest()
+                  )
+                  def _sign(k, msg):
+                      return hmac.new(k, msg.encode("utf-8"), hashlib.sha256).digest()
+                  k_signing = _sign(
+                      _sign(_sign(_sign(("AWS4" + self.sk).encode("utf-8"), date_stamp), "auto"), "s3"),
+                      "aws4_request",
+                  )
+                  sig = hmac.new(k_signing, sts.encode("utf-8"), hashlib.sha256).hexdigest()
+                  auth = f"AWS4-HMAC-SHA256 Credential={self.ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+                  req_headers = {
+                      "Host": self.host,
+                      "x-amz-date": amz_date,
+                      "x-amz-content-sha256": payload_hash,
+                      "Authorization": auth,
+                      "User-Agent": "yinzi-gh-r2-sync/1.0",
+                  }
+                  if extra_headers:
+                      req_headers.update(extra_headers)
+                  url = f"https://{self.host}{uri_path}" + (f"?{canonical_qs}" if canonical_qs else "")
+                  req = urllib.request.Request(
+                      url,
+                      data=body if method in ("PUT", "POST") else None,
+                      method=method,
+                      headers=req_headers,
+                  )
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                  try:
+                      with opener.open(req, timeout=timeout) as r:
+                          return r.status, dict(r.headers.items()), r.read()
+                  except urllib.error.HTTPError as e:
+                      return e.code, dict(e.headers.items()), e.read()
+
+              def list_objects(self):
+                  items = []
+                  token = None
+                  ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+                  while True:
+                      q = {"list-type": "2", "max-keys": "1000"}
+                      if token:
+                          q["continuation-token"] = token
+                      st, _, raw = self._signed_request("GET", f"/{self.bucket}", query_params=q, timeout=30)
+                      if st != 200:
+                          raise RuntimeError(f"R2 list_objects HTTP {st}")
+                      root = ET.fromstring(raw)
+                      for node in root.findall("s3:Contents", ns):
+                          items.append({
+                              "key": node.findtext("s3:Key", "", ns),
+                              "size": int(node.findtext("s3:Size", "0", ns)),
+                          })
+                      if root.findtext("s3:IsTruncated", "false", ns).lower() == "true":
+                          token = root.findtext("s3:NextContinuationToken", None, ns)
+                          if not token:
+                              break
+                      else:
+                          break
+                  return items
+
+              def head_object(self, key):
+                  uri = f"/{self.bucket}/{urllib.parse.quote(key.lstrip('/'), safe='/')}"
+                  st, hdrs, _ = self._signed_request("HEAD", uri, timeout=20)
+                  if st == 200:
+                      norm = {k.lower(): v for k, v in hdrs.items()}
+                      return {"size": int(norm.get("content-length", "0")), "etag": norm.get("etag", "").strip('"')}
+                  return None
+
+              def delete_object(self, key):
+                  uri = f"/{self.bucket}/{urllib.parse.quote(key.lstrip('/'), safe='/')}"
+                  st, _, _ = self._signed_request("DELETE", uri, timeout=30)
+                  if st not in (200, 204):
+                      raise RuntimeError(f"R2 DELETE {key} HTTP {st}")
+
+              def upload_file(self, local_path, key, workers=8):
+                  size = os.path.getsize(local_path)
+                  existing = self.head_object(key)
+                  if existing and existing["size"] == size:
+                      return {"key": key, "size": size, "skipped": True}
+                  uri = f"/{self.bucket}/{urllib.parse.quote(key.lstrip('/'), safe='/')}"
+                  if size < MULTIPART_THRESHOLD:
+                      data = pathlib.Path(local_path).read_bytes()
+                      st, _, _ = self._signed_request(
+                          "PUT", uri, body=data, extra_headers={"Content-Type": "application/octet-stream"}, timeout=120
+                      )
+                      if st not in (200, 201):
+                          raise RuntimeError(f"R2 PUT {key} HTTP {st}")
+                      return {"key": key, "size": size, "skipped": False, "multipart": False}
+
+                  st_init, _, raw_init = self._signed_request(
+                      "POST", uri, query_params={"uploads": ""}, extra_headers={"Content-Type": "application/octet-stream"}, timeout=30
+                  )
+                  if st_init != 200:
+                      raise RuntimeError(f"R2 InitiateMultipart {key} HTTP {st_init}")
+                  uid = ET.fromstring(raw_init).findtext("{http://s3.amazonaws.com/doc/2006-03-01/}UploadId")
+                  if not uid:
+                      raise RuntimeError("Missing UploadId")
+
+                  ranges = []
+                  off, pnum = 0, 1
+                  while off < size:
+                      ln = min(PART_BYTES, size - off)
+                      ranges.append((pnum, off, ln))
+                      off += ln
+                      pnum += 1
+
+                  def _up(spec):
+                      n, o, ln = spec
+                      with open(local_path, "rb") as fp:
+                          fp.seek(o)
+                          chunk = fp.read(ln)
+                      last_err = ""
+                      for attempt in range(5):
+                          try:
+                              stp, hp, _ = self._signed_request(
+                                  "PUT", uri, query_params={"partNumber": str(n), "uploadId": uid}, body=chunk, timeout=120
+                              )
+                              if stp == 200:
+                                  return n, {k.lower(): v for k, v in hp.items()}.get("etag", "").strip('"')
+                              last_err = f"HTTP {stp}"
+                          except Exception as exc:
+                              last_err = str(exc)
+                          time.sleep(1.5 * (attempt + 1))
+                      raise RuntimeError(f"UploadPart {key}#{n} failed: {last_err}")
+
+                  completed = []
+                  try:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                          for n, et in ex.map(_up, ranges):
+                              completed.append((n, et))
+                      completed.sort(key=lambda x: x[0])
+                      xml_parts = "".join(f'<Part><PartNumber>{n}</PartNumber><ETag>"{e}"</ETag></Part>' for n, e in completed)
+                      body = f"<CompleteMultipartUpload>{xml_parts}</CompleteMultipartUpload>".encode("utf-8")
+                      stc, _, _ = self._signed_request(
+                          "POST", uri, query_params={"uploadId": uid}, body=body, extra_headers={"Content-Type": "application/xml"}, timeout=60
+                      )
+                      if stc != 200:
+                          raise RuntimeError(f"CompleteMultipart {key} HTTP {stc}")
+                      chk = self.head_object(key)
+                      if not chk or chk["size"] != size:
+                          raise RuntimeError(f"HEAD verify mismatch for {key}")
+                      return {"key": key, "size": size, "skipped": False, "multipart": True, "parts": len(completed)}
+                  except Exception:
+                      self._signed_request("DELETE", uri, query_params={"uploadId": uid}, timeout=20)
+                      raise
+
+          # 1. 查询 GitHub Release（兼容 draft 与已发布版本）
+          tag = f"omni-creator-v{ver}"
+          rel_req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases?per_page=30",
+              headers={
+                  "Authorization": f"Bearer {gh_token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "yinzi-gh-r2-sync/1.0",
+              },
+          )
+          with urllib.request.urlopen(rel_req, timeout=30) as resp:
+              releases = json.loads(resp.read().decode("utf-8"))
+          target_rel = next((r for r in releases if r.get("tag_name") == tag), None)
+          if not target_rel:
+              raise SystemExit(f"未在仓库 {repo} 中找到 Release 标签 {tag}（含草稿）")
+
+          asset_by_name = {a["name"]: a for a in target_rel.get("assets", [])}
+          plan_items = []
+          planned_sizes = {}
+          for kind in kinds:
+              fname = f"OmniCreator-Linglong-{ver}-{kind}"
+              asset = asset_by_name.get(fname)
+              if not asset or not asset.get("size"):
+                  raise SystemExit(f"Release {tag} 缺少预期资产: {fname}")
+              r2_key = f"linglong/{ver}/{fname}"
+              planned_sizes[r2_key] = int(asset["size"])
+              plan_items.append((fname, r2_key, asset["url"], int(asset["size"])))
+
+          # 2. 检查 R2 免费 9.5 GiB 容量护栏并规划旧版本裁剪
+          r2 = R2Client(account_id, bucket, ak, sk)
+          existing = r2.list_objects()
+          existing_map = {x["key"]: x["size"] for x in existing}
+          to_prune = plan_r2_prune(existing, "linglong/", ver, keep_versions)
+
+          merged = dict(existing_map)
+          for dk in to_prune:
+              merged.pop(dk, None)
+          merged.update(planned_sizes)
+          projected = sum(merged.values())
+          if projected > R2_FREE_GUARD_BYTES:
+              raise SystemExit(
+                  f"R2 免费护栏拦截: 预计总占用 {projected / 1024**3:.2f} GiB 超过 9.50 GiB"
+              )
+
+          if dry_run:
+              summary = {
+                  "ok": True,
+                  "dry_run": True,
+                  "version": ver,
+                  "draft_release": bool(target_rel.get("draft")),
+                  "matched_assets": len(plan_items),
+                  "already_in_r2": sum(1 for _, k, _, sz in plan_items if existing_map.get(k) == sz),
+                  "would_upload": [f for f, k, _, sz in plan_items if existing_map.get(k) != sz],
+                  "would_prune": to_prune,
+                  "projected_r2_gib": round(projected / 1024**3, 4),
+              }
+              print(json.dumps(summary, ensure_ascii=False, indent=2))
+              sys.exit(0)
+
+          pruned = []
+          for dk in to_prune:
+              r2.delete_object(dk)
+              pruned.append(dk)
+
+          # 3. 逐包从 GitHub 机房拉取并 8 线程并发直推 R2（每次完立刻删临时文件，保护 Runner 磁盘）
+          results = []
+          t_all = time.time()
+          with tempfile.TemporaryDirectory(prefix="r2sync-") as tmpdir:
+              for fname, r2_key, asset_url, expected_size in plan_items:
+                  t0 = time.time()
+                  if existing_map.get(r2_key) == expected_size:
+                      results.append({"file": fname, "size": expected_size, "skipped": True, "seconds": 0.0})
+                      print(f"[SKIP] {fname} ({expected_size / 1048576:.1f} MiB) 已存在于 R2", flush=True)
+                      continue
+                  tmp_path = os.path.join(tmpdir, fname)
+                  try:
+                      # curl 跨域名 302 跳转时会自动剥离 Authorization，兼容 GitHub 签名对象存储
+                      subprocess.run(
+                          [
+                              "curl",
+                              "-fSL",
+                              "--retry",
+                              "3",
+                              "--retry-delay",
+                              "2",
+                              "-H",
+                              f"Authorization: Bearer {gh_token}",
+                              "-H",
+                              "Accept: application/octet-stream",
+                              "-o",
+                              tmp_path,
+                              asset_url,
+                          ],
+                          check=True,
+                      )
+                      actual_size = os.path.getsize(tmp_path)
+                      if actual_size != expected_size:
+                          raise RuntimeError(f"下载大小不一致 {fname}: {actual_size} != {expected_size}")
+                      t_dl = time.time() - t0
+                      up_res = r2.upload_file(tmp_path, r2_key, workers=8)
+                      t_tot = time.time() - t0
+                      mbps = (expected_size / 1048576) / max(0.1, t_tot - t_dl)
+                      up_res.update({"file": fname, "download_s": round(t_dl, 1), "total_s": round(t_tot, 1), "upload_mbps": round(mbps, 1)})
+                      results.append(up_res)
+                      print(
+                          f"[DONE] {fname} ({expected_size / 1048576:.1f} MiB) "
+                          f"下载 {t_dl:.1f}s + 上传 {t_tot - t_dl:.1f}s ({mbps:.1f} MB/s)",
+                          flush=True,
+                      )
+                  finally:
+                      if os.path.exists(tmp_path):
+                          os.remove(tmp_path)
+
+          print(
+              json.dumps(
+                  {
+                      "ok": True,
+                      "version": ver,
+                      "draft_release": bool(target_rel.get("draft")),
+                      "projected_r2_gib": round(projected / 1024**3, 4),
+                      "pruned": pruned,
+                      "total_seconds": round(time.time() - t_all, 1),
+                      "results": results,
+                  },
+                  ensure_ascii=False,
+                  indent=2,
+              )
+          )
