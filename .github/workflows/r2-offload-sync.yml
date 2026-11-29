@@ -27,8 +27,10 @@ on:
         default: false
         type: boolean
 
+# GitHub REST API 仅向具备 contents: write 的令牌返回未发布草稿（draft）Release；
+# 本工作流仅限 workflow_dispatch 触发，只做只读下载不修改仓库或 Release。
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: r2-offload-sync-${{ inputs.version }}
@@ -315,7 +317,7 @@ jobs:
           # 1. 查询 GitHub Release（兼容 draft 与已发布版本）
           tag = f"omni-creator-v{ver}"
           rel_req = urllib.request.Request(
-              f"https://api.github.com/repos/{repo}/releases?per_page=30",
+              f"https://api.github.com/repos/{repo}/releases?per_page=100",
               headers={
                   "Authorization": f"Bearer {gh_token}",
                   "Accept": "application/vnd.github+json",
