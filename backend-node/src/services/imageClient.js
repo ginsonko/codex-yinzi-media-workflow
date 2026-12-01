@@ -388,7 +388,7 @@ function geminiAspectRatio(size) {
 }
 
 function parseSizeWxHForGemini(size) {
-  const match = String(size || '').trim().toLowerCase().replace(/\s/g, '').match(/^(\d+)[x*](\d+)$/);
+  const match = String(size || '').trim().toLowerCase().replace(/\s/g, '').match(/^(\d+)[x*×](\d+)$/);
   if (!match) return null;
   const w = parseInt(match[1], 10);
   const h = parseInt(match[2], 10);
@@ -401,6 +401,10 @@ function parseSizeWxHForGemini(size) {
  * 顶层字段会被忽略 → 行为变为「匹配参考图尺寸」或近 1:1；参考图多为横屏四视图时成片易为横屏，
  * 再在本地 contain 到 9:16 就会出现上下黑边。
  * imageSize（1K/2K/4K）见官方文档，仅 gemini-3.x 图生模型支持；2.5 不传。
+ * 分档规则：
+ *   - 仅当调用方显式请求 4K（如 '4K' / 独立 4K 标记，或像素长边 >= 3000 如 3840x2160 / 4096x4096）时传 '4K'；
+ *   - 显式 '2K' 或常见高清档位（1200 <= 长边 < 3000，如 1440x2560 / 2048x1152 / 2560x1440）保持 '2K'；
+ *   - 小尺寸（如 1024x1024 / '1K'）或仅传比例（如 '16:9'）默认传 '1K'，避免默认请求误烧 4K 额度。
  */
 function buildGeminiImageConfig(aspectRatio, modelName, size) {
   const imageConfig = { aspectRatio };
@@ -408,10 +412,19 @@ function buildGeminiImageConfig(aspectRatio, modelName, size) {
   const supportsImageSize =
     m.includes('gemini-3') || m.includes('3.1-flash-image') || m.includes('3-pro-image');
   if (supportsImageSize) {
-    const px = parseSizeWxHForGemini(size);
+    const raw = String(size || '').trim();
+    const px = parseSizeWxHForGemini(raw);
     const longEdge = px ? Math.max(px.w, px.h) : 0;
-    // 与项目里常见 1440/2560 档位对齐用 2K；仅小尺寸用 1K（避免默认 4K token 暴涨）
-    imageConfig.imageSize = longEdge >= 1200 ? '2K' : '1K';
+    const explicit4K = /^4k$/i.test(raw) || /(?:^|[\s_:-])4k(?:$|[\s_:-])/i.test(raw);
+    const explicit2K = /^2k$/i.test(raw) || /(?:^|[\s_:-])2k(?:$|[\s_:-])/i.test(raw);
+    const explicit1K = /^1k$/i.test(raw) || /(?:^|[\s_:-])1k(?:$|[\s_:-])/i.test(raw);
+    if (explicit4K || longEdge >= 3000) {
+      imageConfig.imageSize = '4K';
+    } else if (!explicit1K && (explicit2K || longEdge >= 1200)) {
+      imageConfig.imageSize = '2K';
+    } else {
+      imageConfig.imageSize = '1K';
+    }
   }
   return imageConfig;
 }
@@ -2013,6 +2026,7 @@ module.exports = {
   fixAgnesImageSize,
   isAgnesImageConfig,
   fixOpenAIImageSize,
+  buildGeminiImageConfig,
   prepareReferenceImageForTransport,
   /** 图床 URL 缓存（image_proxy_cache），供 SD2 认证等复用 */
   getProxyCache,
